@@ -13,5 +13,14 @@
       "schedule": ["* 2-5 * * *"],
       "automerge": true,
     },
+    {
+      // Crates from crates.io. Others, and major updates, need a review. The
+      // delay is for bad releases to be withdrawn.
+      "matchManagers": ["cargo"],
+      "matchDepNames": ["libc", "serde", "serde_json"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "minimumReleaseAge": "3 days",
+      "automerge": true,
+    },
   ],
 }
