@@ -1,0 +1,17 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", ":gitSignOff"],
+  "timezone": "UTC",
+  "packageRules": [
+    {
+      // libkrun 2.0 is not released, so follow the head of its main branch. The
+      // build must pass, but it does not boot a VM: see the README before
+      // relying on this for a release.
+      "matchManagers": ["cargo"],
+      "matchDepNames": ["libkrun"],
+      "matchUpdateTypes": ["digest"],
+      "schedule": ["* 2-5 * * *"],
+      "automerge": true,
+    },
+  ],
+}
