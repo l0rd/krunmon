@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Runs a Podman container in a libkrun microVM and monitors it"
 license = "Apache-2.0"
+repository = "https://github.com/l0rd/krunmon"
 
 [dependencies]
 # libkrun 2.0 is not released. Renovate moves this to the head of main. It must
