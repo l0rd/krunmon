@@ -8,6 +8,7 @@
 //! could not report how the container ended.
 
 mod cli;
+mod ctl;
 mod log;
 mod monitor;
 mod protocol;
@@ -20,6 +21,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--version") => println!("krunmon version {}", env!("CARGO_PKG_VERSION")),
+        Some("ctl") => exit(ctl::run(&args[1..])),
         Some("vmm") => {
             if let Err(e) = vmm::run(&args[1..]) {
                 eprintln!("krunmon: {e}");

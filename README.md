@@ -32,8 +32,115 @@ with a local checkout instead (this changes `Cargo.lock`, so restore it after):
 
     cargo build --release --config 'patch."https://github.com/libkrun/libkrun".libkrun.path="../libkrun/src/libkrun"'
 
-Podman looks for `krunmon` in its helper binary directories, and for `kernel`,
-`initramfs.cpio.gz` and `upper-template.ext4` in a `krun` directory next to it.
+## Getting started
+
+### The files of the VM
+
+A VM boots from three files, which Podman looks for in a `krun` directory next
+to `krunmon`, in one of its helper binary directories:
+
+| File | What | From |
+| --- | --- | --- |
+| `kernel` | arm64 kernel | the static release of Kata Containers |
+| `initramfs.cpio.gz` | the guest init, `krun-init`, and a static crun | Podman's `contrib/krun/mkinitramfs.sh` |
+| `upper-template.ext4` | empty, sparse ext4 file system of 64 GiB, which the writable disk of a container is cloned from | `mkfs.ext4`, on Linux |
+
+`contrib/prepare-vm-files.sh` makes them all, and builds `krunmon` next to
+them. It downloads Kata Containers (about 700 MB, of which it keeps the 18 MB
+kernel) and crun, needs a checkout of Podman's `macos-krun` branch, and creates
+the template on a Linux host over ssh, as macOS has no `mkfs.ext4`:
+
+    LINUX_HOST=my-linux-box PODMAN_SRC=../podman contrib/prepare-vm-files.sh ~/krun-libexec
+
+### Without Podman
+
+`contrib/run-alpine.sh` runs a command in an Alpine Linux container with
+krunmon alone. It downloads Alpine's root filesystem, converts it to an ext4
+image with `tar2ext4`, and does what Podman does: it writes the OCI runtime
+spec and the configuration of the VM, starts the monitor, asks it to start the
+container, and waits for the exit file.
+
+    contrib/run-alpine.sh ~/krun-libexec
+    contrib/run-alpine.sh ~/krun-libexec sh -c 'echo hello > /hello; uname -a'
+    contrib/run-alpine.sh ~/krun-libexec cat /hello
+
+The container's writable disk is kept in `./krun-example`, so files written by
+one run are there in the next. The guest console is in
+`krun-example/run/console.log`.
+
+### With Podman
+
+Build Podman's `macos-krun` branch with its native engine, and point it at the
+directory:
+
+    cd ../podman
+    CGO_ENABLED=1 go build -tags "containers_image_openpgp exclude_graphdriver_btrfs" -o bin/podman-native ./cmd/podman
+    export CONTAINERS_HELPER_BINARY_DIR=~/krun-libexec
+    bin/podman-native system connection add krun krun://
+    bin/podman-native --connection krun run --rm docker.io/library/alpine echo hello
+
+A `krun://` connection selects the native engine; `CONTAINER_HOST=krun://`
+does too. Pulling needs a `policy.json` in `~/.config/containers`, or
+`--signature-policy`, as Podman on macOS does not install one yet. Short names
+such as `alpine` also need a `registries.conf` there.
+
+## Command line
+
+Podman starts the monitor with the options of conmon that apply. It forks: the
+command returns once the sockets are ready, and the monitor goes on in the
+background.
+
+| Option | |
+| --- | --- |
+| `-c`, `--cid ID` | Container ID, made of letters and digits. Required |
+| `--run-dir DIR` | Directory for the sockets and `console.log`, and working directory of the monitor. Required |
+| `--vm-config FILE` | Configuration of the VM, read on start. Required |
+| `--exit-dir DIR` | Where to write the exit code, in a file named after the ID. Required |
+| `--persist-dir DIR` | Where to write the exit code in `exit`, and `oom` if the container ran out of memory. Required |
+| `-p`, `--container-pidfile FILE` | Where to write the PID of the monitor, once the sockets are ready |
+| `-l`, `--log-path DRIVER` | `k8s-file:PATH`, `passthrough` (to the monitor's own output) or `none` (the default) |
+| `--log-size-max BYTES` | Start a new log file past this size |
+| `--log-max-files N` | Old log files to keep, as `PATH.1` and so on |
+| `--log-tag TAG` | Tag for each line of the log |
+| `-i` | Pass standard input from attached clients to the container |
+| `--timeout SECONDS` | Kill the container after this long, with exit code -1 |
+| `--exit-command PATH`, `--exit-command-arg ARG` | Command to run once the container exited and the VM is gone |
+
+The monitor reads `_OCI_SYNCPIPE` from the environment: the number of a file
+descriptor where it writes `{"data": PID}` when it is ready, or
+`{"data": -1, "message": "..."}` if it fails.
+
+Other commands:
+
+| Command | |
+| --- | --- |
+| `krunmon ctl SOCKET REQUEST` | Sends a request to a control socket, and prints the reply. Exits with 1 if the reply has an error |
+| `krunmon vmm FILE` | Runs a VM. Only the monitor starts it |
+| `krunmon --version` | |
+
+### The configuration of the VM
+
+`--vm-config` is a JSON file. The IDs of disks are their serial numbers in the
+guest, and the guest finds the share of its files by the tag `krun`:
+
+```json
+{
+  "kernel": "/path/to/krun/kernel",
+  "initramfs": "/path/to/krun/initramfs.cpio.gz",
+  "cpus": 1,
+  "memory_mib": 512,
+  "disks": [
+    {"id": "layer0", "path": "/path/to/layer.ext4", "read_only": true},
+    {"id": "upper", "path": "/path/to/upper.ext4", "read_only": false}
+  ],
+  "shares": [{"tag": "krun", "path": "/path/to/guest", "read_only": true}]
+}
+```
+
+The shared directory holds `config.json`, the OCI runtime spec, and
+`guest.json`, with what the guest needs besides it: the IDs of the layers
+(bottom first) and of the writable disk, the user to resolve, and copies of the
+files to bind-mount. See `GuestConfig` in Podman's `pkg/krun/krun.go`.
 
 ## Sockets
 
