@@ -27,7 +27,8 @@ downloads libkrun and links it statically, so it need not be installed.
     make clean
 
 libkrun 2.0 is not released, so `Cargo.toml` pins a commit of its main branch.
-Renovate updates it every night, and merges the update if it builds. To build
+Renovate updates it when main moves, and merges the update if it builds, as it
+does for every other dependency. To build
 with a local checkout instead (this changes `Cargo.lock`, so restore it after):
 
     cargo build --release --config 'patch."https://github.com/libkrun/libkrun".libkrun.path="../libkrun/src/libkrun"'
@@ -154,8 +155,6 @@ The guest console is in `console.log` in the run directory.
 
 ## TODO
 
-- **GitHub setup.** Install the Renovate app, allow auto-merge, and require the
-  `build` check on `main`.
 - **CI tests with a VM.** The unit tests do not boot a VM, so a libkrun update
   that builds but does not work is merged. Tests that do need a self-hosted
   runner: GitHub's arm64 macOS runners have no nested virtualization. Until
