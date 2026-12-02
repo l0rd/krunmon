@@ -2,25 +2,9 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["config:recommended", ":gitSignOff"],
   "timezone": "UTC",
-  "packageRules": [
-    {
-      // libkrun 2.0 is not released, so follow the head of its main branch. The
-      // build must pass, but it does not boot a VM: see the README before
-      // relying on this for a release.
-      "matchManagers": ["cargo"],
-      "matchDepNames": ["libkrun"],
-      "matchUpdateTypes": ["digest"],
-      "schedule": ["* 2-5 * * *"],
-      "automerge": true,
-    },
-    {
-      // Crates from crates.io. Others, and major updates, need a review. The
-      // delay is for bad releases to be withdrawn.
-      "matchManagers": ["cargo"],
-      "matchDepNames": ["libc", "serde", "serde_json"],
-      "matchUpdateTypes": ["minor", "patch"],
-      "minimumReleaseAge": "3 days",
-      "automerge": true,
-    },
-  ],
+  // krunmon is a proof of concept: every update, including the commit of
+  // libkrun that Cargo.toml pins, is merged as soon as the build check passes.
+  // The build does not boot a VM: see the README before a release.
+  "automerge": true,
+  "prHourlyLimit": 0,
 }
