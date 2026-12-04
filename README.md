@@ -3,13 +3,14 @@
 krunmon runs a Podman container in a [libkrun](https://github.com/libkrun/libkrun)
 microVM on macOS and monitors it. It plays the role that conmon has on Linux:
 one krunmon per container, started by Podman, with conmon's exit files and
-k8s-file log format.
+k8s-file log format, consistent with libpod's conmon contract.
 
 It is two processes:
 
 - The **monitor** starts when Podman creates the container in the runtime. It
-  listens on the control and attach sockets in the container's run directory,
-  writes the log, and reports how the container ended.
+  listens on the control (`ctl.sock`) and attach (`attach`) sockets in the
+  container's run directory (host side), writes the log, and reports how the
+  container ended.
 - The **VMM** is a child that the monitor starts when Podman starts the
   container. libkrun ends the process that runs a VM whenever the guest does,
   so it cannot be the monitor.
@@ -20,18 +21,13 @@ The guest side (`cmd/krun-init`, `pkg/krun`) is in the Podman repository.
 ## Build
 
 Needs macOS on Apple silicon, the Xcode command line tools and Rust. Cargo
-downloads libkrun and links it statically, so it need not be installed.
+downloads libkrun and links it statically.
 
-    make        # builds and signs target/release/krunmon
-    make test
-    make clean
-
-libkrun 2.0 is not released, so `Cargo.toml` pins a commit of its main branch.
-Renovate updates it when main moves, and merges the update if it builds, as it
-does for every other dependency. To build
-with a local checkout instead (this changes `Cargo.lock`, so restore it after):
-
-    cargo build --release --config 'patch."https://github.com/libkrun/libkrun".libkrun.path="../libkrun/src/libkrun"'
+```bash
+make        # builds and signs target/release/krunmon
+make test
+make clean
+```
 
 ## Getting started
 
@@ -42,16 +38,22 @@ to `krunmon`, in one of its helper binary directories:
 
 | File | What | From |
 | --- | --- | --- |
-| `kernel` | arm64 kernel | the static release of Kata Containers |
-| `initramfs.cpio.gz` | the guest init, `krun-init`, and a static crun | Podman's `contrib/krun/mkinitramfs.sh` |
+| `kernel` | arm64 kernel | the static [release of Kata Containers](https://github.com/kata-containers/kata-containers/releases) |
+| `initramfs.cpio.gz` | the guest init, `krun-init`, and a static `crun` | Podman's `contrib/krun/mkinitramfs.sh` |
 | `upper-template.ext4` | empty, sparse ext4 file system of 64 GiB, which the writable disk of a container is cloned from | `mkfs.ext4`, on Linux |
 
 `contrib/prepare-vm-files.sh` makes them all, and builds `krunmon` next to
 them. It downloads Kata Containers (about 700 MB, of which it keeps the 18 MB
-kernel) and crun, needs a checkout of Podman's `macos-krun` branch, and creates
-the template on a Linux host over ssh, as macOS has no `mkfs.ext4`:
+kernel) and [`crun`](https://github.com/containers/crun/releases/), needs a
+checkout of Podman's `macos-krun` branch, and creates the template on a Linux host
+over ssh, as macOS has no `mkfs.ext4`:
 
-    LINUX_HOST=my-linux-box PODMAN_SRC=../podman contrib/prepare-vm-files.sh ~/krun-libexec
+```bash
+export LINUX_HOST="<hostname>" # mandatory to build upper-template.ext4
+export PODMAN_SRC="<path>"     # default is "../podman"
+export VMFILES="<path>"        # default is "target/release/"
+./contrib/prepare-vm-files.sh
+```
 
 ### Without Podman
 
@@ -61,9 +63,11 @@ image with `tar2ext4`, and does what Podman does: it writes the OCI runtime
 spec and the configuration of the VM, starts the monitor, asks it to start the
 container, and waits for the exit file.
 
-    contrib/run-alpine.sh ~/krun-libexec
-    contrib/run-alpine.sh ~/krun-libexec sh -c 'echo hello > /hello; uname -a'
-    contrib/run-alpine.sh ~/krun-libexec cat /hello
+```bash
+contrib/run-alpine.sh target/release
+contrib/run-alpine.sh target/release sh -c 'echo hello > /hello; uname -a'
+contrib/run-alpine.sh target/release cat /hello
+```
 
 The container's writable disk is kept in `./krun-example`, so files written by
 one run are there in the next. The guest console is in
@@ -72,22 +76,29 @@ one run are there in the next. The guest console is in
 ### With Podman
 
 Build Podman's `macos-krun` branch with its native engine, and point it at the
-directory:
+vmfiles directory:
 
-    cd ../podman
-    CGO_ENABLED=1 go build -tags "containers_image_openpgp exclude_graphdriver_btrfs" -o bin/podman-native ./cmd/podman
-    export CONTAINERS_HELPER_BINARY_DIR=~/krun-libexec
-    bin/podman-native system connection add krun krun://
-    bin/podman-native --connection krun run --rm docker.io/library/alpine echo hello
+```bash
+export CONTAINERS_HELPER_BINARY_DIR="<vmfiles-path>"
+export CONTAINER_HOST=krun://
+make podman
+./bin/podman run --rm docker.io/library/alpine echo hello
+```
 
-A `krun://` connection selects the native engine; `CONTAINER_HOST=krun://`
-does too. Pulling needs a `policy.json` in `~/.config/containers`, or
-`--signature-policy`, as Podman on macOS does not install one yet. Short names
-such as `alpine` also need a `registries.conf` there.
+A `krun://` connection selects the native engine.
+Pulling needs a `policy.json` in `~/.config/containers` as Podman on macOS
+does not install one yet.
+Short names such as `alpine` also need a `registries.conf` there.
+
+The VM can be watched using:
+
+```bash
+watch -n1 "pgrep -lf 'krunmon vmm'"
+```
 
 ## Command line
 
-Podman starts the monitor with the options of conmon that apply. It forks: the
+Podman starts the monitor with the options of `conmon` that apply. It forks: the
 command returns once the sockets are ready, and the monitor goes on in the
 background.
 

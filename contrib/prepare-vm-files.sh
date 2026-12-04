@@ -2,12 +2,12 @@
 # Prepares a directory with krunmon and the files that its VMs boot from,
 # laid out as Podman looks for them:
 #
-#   DIR/krunmon
-#   DIR/krun/kernel               arm64 kernel of Kata Containers
-#   DIR/krun/initramfs.cpio.gz    guest init of Podman, and crun
-#   DIR/krun/upper-template.ext4  empty ext4 file system for writable layers
+#   $VMFILES/krunmon
+#   $VMFILES/krun/kernel               arm64 kernel of Kata Containers
+#   $VMFILES/krun/initramfs.cpio.gz    guest init of Podman, and crun
+#   $VMFILES/krun/upper-template.ext4  empty ext4 file system for writable layers
 #
-# Usage: contrib/prepare-vm-files.sh DIR
+# Usage: contrib/prepare-vm-files.sh
 #
 # Needs: curl, zstd, Go, a checkout of Podman's macos-krun branch in
 # PODMAN_SRC (default ../podman), and ssh access to a Linux host with mkfs.ext4
@@ -21,14 +21,10 @@ CRUN_VERSION=1.31
 CRUN_SHA256=2fd023c8a110edd31a2eb2617a3d7633d2615364938250c89cb13fffd9f0ed38
 TEMPLATE_SIZE=64G
 
-if [[ $# -ne 1 ]]; then
-    sed -n '2,/^set /p' "$0" | sed '$d; s/^# \{0,1\}//' >&2
-    exit 2
-fi
-repo=$(cd "$(dirname "$0")/.." && pwd)
-mkdir -p "$1/krun"
-dir=$(cd "$1" && pwd)
-podman_src=$(cd "${PODMAN_SRC:-$repo/../podman}" && pwd)
+krunmon_src=$(cd "$(dirname "$0")/.." && pwd)
+podman_src=${PODMAN_SRC:-$krunmon_src/../podman}
+target_dir=$(cd "${VMFILES:-$krunmon_src/target/release/}" && pwd)
+mkdir -p "$target_dir/krun"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -37,7 +33,7 @@ say() { echo "==> $*" >&2; }
 # The kernel is in the static release of Kata Containers, an archive of
 # about 700 MB. It is read as a stream, so only the kernel is written to disk.
 kernel() {
-    local out=$dir/krun/kernel
+    local out=$target_dir/krun/kernel
     [[ -e $out ]] && return
     say "Downloading Kata Containers $KATA_VERSION for its kernel"
     local url=https://github.com/kata-containers/kata-containers/releases/download/$KATA_VERSION/kata-static-$KATA_VERSION-arm64.tar.zst
@@ -61,7 +57,7 @@ kernel() {
 # The template is created on Linux, as macOS has no mkfs.ext4. It is sparse,
 # and travels as a sparse tar of a few hundred KB.
 template() {
-    local out=$dir/krun/upper-template.ext4
+    local out=$target_dir/krun/upper-template.ext4
     [[ -e $out ]] && return
     if [[ -z ${LINUX_HOST:-} ]]; then
         echo "set LINUX_HOST to a Linux host that ssh can reach, to create the disk template" >&2
@@ -83,7 +79,7 @@ SCRIPT
 }
 
 initramfs() {
-    local out=$dir/krun/initramfs.cpio.gz
+    local out=$target_dir/krun/initramfs.cpio.gz
     [[ -e $out ]] && return
     if [[ ! -x $podman_src/contrib/krun/mkinitramfs.sh ]]; then
         echo "$podman_src is not a checkout of Podman's macos-krun branch: set PODMAN_SRC" >&2
@@ -98,11 +94,17 @@ initramfs() {
     "$podman_src/contrib/krun/mkinitramfs.sh" "$crun" "$out"
 }
 
-kernel
+krunmon() {
+    local out=$target_dir/krunmon
+    [[ -e $out ]] && return
+    say "Building krunmon"
+    make -C "$krunmon_src" >/dev/null
+    local built=$krunmon_src/target/release/krunmon
+    [[ $built -ef $target_dir/krunmon ]] || install -m 0755 "$built" "$target_dir/krunmon"
+}
+
 template
+kernel
 initramfs
-say "Building krunmon"
-make -C "$repo" >/dev/null
-install -m 0755 "$repo/target/release/krunmon" "$dir/krunmon"
-say "Done: use $dir as a helper binary directory"
-ls -lsh "$dir/krunmon" "$dir/krun"
+krunmon
+say "Done: use $target_dir as a helper binary directory"
