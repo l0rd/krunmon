@@ -9,7 +9,7 @@ repository = "https://github.com/l0rd/krunmon"
 [dependencies]
 # libkrun 2.0 is not released. Renovate moves this to the head of main. It must
 # be a full commit in rev, as Renovate skips a dependency on a branch.
-libkrun = { git = "https://github.com/libkrun/libkrun", rev = "8833b0cc3da53253d34790a0e912873643ea7998", features = ["blk", "net"] }
+libkrun = { git = "https://github.com/libkrun/libkrun", rev = "aae0d145857219dfc83893e0128c06251179fa6b", features = ["blk", "net"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
