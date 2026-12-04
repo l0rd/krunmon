@@ -20,13 +20,50 @@ pub struct VmConfig {
     pub memory_mib: u32,
     pub disks: Vec<Disk>,
     pub shares: Vec<Share>,
+    #[serde(default)]
+    pub networks: Vec<Network>,
 }
+
+/// A network that the VM is attached to, through its switch (krun-net).
+#[derive(Debug, Deserialize)]
+pub struct Network {
+    /// The socket of the switch.
+    pub socket: String,
+    pub mac: String,
+    /// Sent as it is to the switch.
+    pub request: serde_json::Value,
+}
+
+impl Network {
+    /// The MAC address as bytes.
+    pub fn mac_bytes(&self) -> Option<[u8; 6]> {
+        let mut mac = [0; 6];
+        let mut parts = self.mac.split(':');
+        for byte in &mut mac {
+            *byte = u8::from_str_radix(parts.next()?, 16).ok()?;
+        }
+        parts.next().is_none().then_some(mac)
+    }
+}
+
+/// The reply of a switch to a network request.
+#[derive(Debug, Deserialize)]
+pub struct NetworkReply {
+    #[serde(default)]
+    pub error: String,
+}
+
+/// The first descriptor that the VMM gets for networks, in their order.
+pub const FIRST_NETWORK_FD: i32 = 3;
 
 #[derive(Debug, Deserialize)]
 pub struct Disk {
     pub id: String,
     pub path: String,
     pub read_only: bool,
+    /// Only one VM at a time may use the disk.
+    #[serde(default)]
+    pub lock: bool,
 }
 
 #[derive(Debug, Deserialize)]

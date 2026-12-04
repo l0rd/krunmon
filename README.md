@@ -145,14 +145,33 @@ guest, and the guest finds the share of its files by the tag `krun`:
     {"id": "layer0", "path": "/path/to/layer.ext4", "read_only": true},
     {"id": "upper", "path": "/path/to/upper.ext4", "read_only": false}
   ],
-  "shares": [{"tag": "krun", "path": "/path/to/guest", "read_only": true}]
+  "shares": [{"tag": "krun", "path": "/path/to/guest", "read_only": true}],
+  "networks": [
+    {
+      "socket": "/path/to/krun-net/network.sock",
+      "mac": "02:00:0a:58:00:02",
+      "request": {"op": "attach", "ip": "10.88.0.2", "names": ["web"], "ports": []}
+    }
+  ]
 }
 ```
 
+A disk with `"lock": true`, such as a disk volume, is locked with `flock` while
+the VM runs: a second VM that needs it does not start.
+
+Each network is a switch, `krun-net`, which Podman starts. On start, the monitor
+connects to the socket of each switch, sends `request` as a line of JSON, and
+gets back a reply and one end of a datagram socket pair. It passes that socket
+to the VMM as descriptor 3, 4 and so on, for libkrun's virtio-net device. The VM
+stays on the network, with its DNS names and published ports, while the monitor
+keeps the connection open. See `NetworkAttachRequest` in Podman's
+`pkg/krun/krun.go`.
+
 The shared directory holds `config.json`, the OCI runtime spec, and
 `guest.json`, with what the guest needs besides it: the IDs of the layers
-(bottom first) and of the writable disk, the user to resolve, and copies of the
-files to bind-mount. See `GuestConfig` in Podman's `pkg/krun/krun.go`.
+(bottom first) and of the writable disk, the user to resolve, where the source
+of each bind mount is (a copy in the share, another share, or a disk), the
+volumes to prepare, and the network interfaces to configure. See `GuestConfig` in Podman's `pkg/krun/krun.go`.
 
 ## Sockets
 
