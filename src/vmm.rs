@@ -1,19 +1,24 @@
 //! The process that runs the VM.
 
 use std::io::{self, Read};
+use std::os::fd::{FromRawFd, OwnedFd};
 
 use krun::device_builders::MmioDeviceManager;
 use krun::device_builders::TsiFlags;
 use krun::device_builders::VsockDevice;
 use krun::{
     BlockDevice, ConsoleDevice, DiskFormat, FsDevice, KernelFormat, LogLevel, LogOptions, LogStyle,
-    Payload, PermissionSemantics, RngDevice, SyncMode, VmmBuilder,
+    NetDevice, NetFlags, Payload, PermissionSemantics, RngDevice, SyncMode, VmmBuilder,
 };
 
-use crate::protocol::{PORT, VSOCK_SOCKET, VmConfig};
+use crate::protocol::{FIRST_NETWORK_FD, PORT, VSOCK_SOCKET, VmConfig};
 
 /// The CID of the guest. It only needs to be unique within the VM.
 const GUEST_CID: u64 = 3;
+
+/// The only feature of virtio-net that the switch supports: its frames have
+/// complete checksums and are not larger than the MTU.
+const VIRTIO_NET_F_MAC: u32 = 1 << 5;
 
 const CMDLINE: &str = "console=hvc0 quiet panic=-1";
 
@@ -66,6 +71,21 @@ fn run_vm(config: &VmConfig) -> Result<(), Box<dyn std::error::Error>> {
             device.set_fixed_owner(0, 0)?;
         }
         devices.add(device);
+    }
+
+    for (i, network) in config.networks.iter().enumerate() {
+        let mac = network
+            .mac_bytes()
+            .ok_or_else(|| format!("invalid MAC address {}", network.mac))?;
+        // SAFETY: the monitor passes the socket of each network in order.
+        let fd = unsafe { OwnedFd::from_raw_fd(FIRST_NETWORK_FD + i as i32) };
+        devices.add(NetDevice::new_unixgram_fd(
+            &format!("net{i}"),
+            fd,
+            &mac,
+            VIRTIO_NET_F_MAC,
+            NetFlags::empty(),
+        )?);
     }
 
     let mut vsock = VsockDevice::new(GUEST_CID, TsiFlags::empty())?;

@@ -11,6 +11,7 @@ mod cli;
 mod ctl;
 mod log;
 mod monitor;
+mod network;
 mod protocol;
 mod util;
 mod vmm;

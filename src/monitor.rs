@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use crate::cli::{Config, LogDriver};
 use crate::log::K8sLog;
 use crate::protocol::{
-    ATTACH_SOCKET, CTL_SOCKET, CtlReply, CtlRequest, GuestEvent, GuestRequest, Output, VSOCK_SOCKET,
+    ATTACH_SOCKET, CTL_SOCKET, CtlReply, CtlRequest, FIRST_NETWORK_FD, GuestEvent, GuestRequest,
+    Output, VSOCK_SOCKET, VmConfig,
 };
 use crate::util;
 
@@ -341,6 +342,11 @@ struct Monitor {
     stderr_eof: bool,
 
     vmm: Option<Vmm>,
+    /// Locks on disks that only one VM at a time may use.
+    disk_locks: Vec<File>,
+    /// Connections to the switches of the networks, which keep the VM on
+    /// them.
+    network_conns: Vec<UnixStream>,
     /// Ctl clients that wait for the guest to answer a request.
     pending: HashMap<u64, u64>,
     next_request: u64,
@@ -390,6 +396,8 @@ impl Monitor {
             stdout_eof: false,
             stderr_eof: false,
             vmm: None,
+            disk_locks: Vec::new(),
+            network_conns: Vec::new(),
             pending: HashMap::new(),
             next_request: 1,
             power_off_sent: false,
@@ -926,15 +934,58 @@ impl Monitor {
         control.send(&GuestRequest::Kill { id, signal, all });
     }
 
-    fn start_vmm(&self) -> io::Result<Vmm> {
+    fn start_vmm(&mut self) -> io::Result<Vmm> {
+        let config = std::fs::read(&self.cfg.vm_config)?;
+        let config: VmConfig = serde_json::from_slice(&config).map_err(io::Error::other)?;
+        for disk in config.disks.iter().filter(|disk| disk.lock) {
+            let file = File::options().read(true).write(true).open(&disk.path)?;
+            // SAFETY: flock has no memory effects.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                return Err(io::Error::other(format!(
+                    "{} is in use by another container",
+                    disk.path
+                )));
+            }
+            self.disk_locks.push(file);
+        }
+        let mut network_fds = Vec::new();
+        for network in &config.networks {
+            let (conn, fd) = crate::network::attach(network).map_err(|e| {
+                io::Error::other(format!(
+                    "attaching to the network of {}: {e}",
+                    network.socket
+                ))
+            })?;
+            self.network_conns.push(conn);
+            network_fds.push(fd);
+        }
+
         let (r, w) = util::pipe()?;
-        let mut child = Command::new(std::env::current_exe()?)
+        let mut command = Command::new(std::env::current_exe()?);
+        command
             .arg("vmm")
             .arg(&self.cfg.vm_config)
             .stdin(Stdio::from(r))
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        let raw_fds: Vec<i32> = network_fds.iter().map(|fd| fd.as_raw_fd()).collect();
+        // SAFETY: dup2 is async-signal-safe, and the descriptors are open.
+        unsafe {
+            command.pre_exec(move || {
+                // Above the targets first, so that none is overwritten.
+                let base = FIRST_NETWORK_FD + raw_fds.len() as i32 + 64;
+                for (i, &fd) in raw_fds.iter().enumerate() {
+                    util::check(libc::dup2(fd, base + i as i32))?;
+                }
+                for i in 0..raw_fds.len() as i32 {
+                    util::check(libc::dup2(base + i, FIRST_NETWORK_FD + i))?;
+                    libc::close(base + i);
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn()?;
+        drop(network_fds);
         let console = child.stderr.take();
         if let Some(console) = &console {
             util::set_nonblocking(console.as_raw_fd())?;
