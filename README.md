@@ -15,6 +15,9 @@ It is two processes:
   container. libkrun ends the process that runs a VM whenever the guest does,
   so it cannot be the monitor.
 
+`krunmon exec` runs a `podman exec` session, as conmon does: see
+[Exec sessions](#exec-sessions).
+
 The guest side (`cmd/krun-init`, `pkg/krun`) is in the Podman repository.
 `src/protocol.rs` and `pkg/krun/krun.go` must be kept in sync.
 
@@ -106,6 +109,7 @@ background.
 | --- | --- |
 | `-c`, `--cid ID` | Container ID, made of letters and digits. Required |
 | `--run-dir DIR` | Directory for the sockets and `console.log`, and working directory of the monitor. Required |
+| `-b`, `--bundle DIR` | Bundle directory, where the monitor creates conmon's `ctl` FIFO, to which Podman writes terminal sizes |
 | `--vm-config FILE` | Configuration of the VM, read on start. Required |
 | `--exit-dir DIR` | Where to write the exit code, in a file named after the ID. Required |
 | `--persist-dir DIR` | Where to write the exit code in `exit`, and `oom` if the container ran out of memory. Required |
@@ -115,6 +119,7 @@ background.
 | `--log-max-files N` | Old log files to keep, as `PATH.1` and so on |
 | `--log-tag TAG` | Tag for each line of the log |
 | `-i` | Pass standard input from attached clients to the container |
+| `-t` | The container has a terminal, and all its output is on standard output |
 | `--timeout SECONDS` | Kill the container after this long, with exit code -1 |
 | `--exit-command PATH`, `--exit-command-arg ARG` | Command to run once the container exited and the VM is gone |
 
@@ -127,6 +132,7 @@ Other commands:
 | Command | |
 | --- | --- |
 | `krunmon ctl SOCKET REQUEST` | Sends a request to a control socket, and prints the reply. Exits with 1 if the reply has an error |
+| `krunmon exec OPTIONS` | Runs an exec session: see below |
 | `krunmon vmm FILE` | Runs a VM. Only the monitor starts it |
 | `krunmon --version` | |
 
@@ -173,17 +179,48 @@ The shared directory holds `config.json`, the OCI runtime spec, and
 of each bind mount is (a copy in the share, another share, or a disk), the
 volumes to prepare, and the network interfaces to configure. See `GuestConfig` in Podman's `pkg/krun/krun.go`.
 
+### Exec sessions
+
+Podman starts `krunmon exec` for each `podman exec`, with the pipes that it
+gives conmon for an exec session (`_OCI_SYNCPIPE`, `_OCI_STARTPIPE` and
+`_OCI_ATTACHPIPE`). It forks, creates the `attach` socket and the `ctl` FIFO of
+the session in its bundle directory, asks the monitor of the container to run
+the command, relays the streams of the session, and writes its exit code.
+
+| Option | |
+| --- | --- |
+| `-c`, `--cid ID` | Container ID. Required |
+| `-u`, `--session ID` | Exec session ID, made of letters and digits. Required |
+| `--run-dir DIR` | Run directory of the container, where its monitor listens. Required |
+| `-b`, `--bundle DIR` | Directory of the session, and working directory. Required |
+| `--exit-dir DIR` | Where to write the exit code, in a file named after the container ID. Required |
+| `--exec-config FILE` | The process to run, user and privileges: `ExecConfig` in `pkg/krun`. Required |
+| `-t`, `-i` | A terminal, and standard input from attached clients |
+| `--exit-command PATH`, `--exit-command-arg ARG`, `--exit-delay SECONDS` | Command to run once the session ended |
+
 ## Sockets
 
 | Socket in the run directory | Protocol |
 | --- | --- |
-| `ctl.sock` | From Podman, one JSON object per line: `start`, `kill`, `terminate`, `delete`. Each gets a reply with an `error`, empty on success |
+| `ctl.sock` | From Podman and `krunmon exec`, one JSON object per line: `start`, `kill`, `terminate`, `delete`, `exec`. Each gets a reply with an `error`, empty on success; the reply to `exec` carries the streams of the session |
 | `attach` | To a client: a 32-bit big-endian length, then a byte (2 stdout, 3 stderr) and the data. From a client: standard input |
-| `vsock.sock` | libkrun connects here when the guest connects to vsock port 1024. Each connection starts with a line: `control`, `stdin`, `stdout` or `stderr` |
+| `vsock.sock` | libkrun connects here when the guest connects to vsock port 1024. Each connection starts with a line: `control`, `stdin`, `stdout` or `stderr`, or for an exec session `exec-control`, `exec-stdin`, `exec-stdout` or `exec-stderr` and its ID |
 
 The guest console is in `console.log` in the run directory.
 
+libkrun sends what the guest writes to a host socket from the thread that runs
+the VM, and blocks that thread while the socket is full. So that a slow reader
+stalls no other stream, the guest sends output only within a credit of 1 MiB
+for each stream, which krunmon grants back on the control stream as it reads,
+unless an attached client is more than 256 KiB behind.
+
 ## TODO
+
+- **Flow control in libkrun.** With a unix proxy in libkrun that buffers and
+  never blocks the VM, output would need no credit.
+- **Memory of idle VMs.** An idle alpine VM keeps about 100 MiB resident, of
+  which its guest uses about 30 MiB. Try libkrun's balloon device with free page
+  reporting, so that the guest gives back the memory that it freed.
 
 - **CI tests with a VM.** The unit tests do not boot a VM, so a libkrun update
   that builds but does not work is merged. Tests that do need a self-hosted

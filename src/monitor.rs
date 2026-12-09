@@ -3,31 +3,32 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{self, ErrorKind, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStderr, Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::cli::{Config, LogDriver};
+use crate::fdpass;
+use crate::fifo::CtlFifo;
+use crate::io::{
+    AttachClient, BUF_SIZE, LineConn, MAX_BACKLOG, Queue, ReadResult, accept, catch_signals,
+    env_pipe, listen, read, report, spawn_exit_command,
+};
 use crate::log::K8sLog;
 use crate::protocol::{
-    ATTACH_SOCKET, CTL_SOCKET, CtlReply, CtlRequest, FIRST_NETWORK_FD, GuestEvent, GuestRequest,
-    Output, VSOCK_SOCKET, VmConfig,
+    ATTACH_SOCKET, CTL_FIFO, CTL_SOCKET, Credit, CtlReply, CtlRequest, EXEC_CONTROL, EXEC_STDERR,
+    EXEC_STDIN, EXEC_STDOUT, ExecReply, FIRST_NETWORK_FD, GuestEvent, GuestRequest, Output,
+    VSOCK_SOCKET, VmConfig,
 };
 use crate::util;
 
-/// How much to read at once. Podman reads messages of up to this size and one
-/// byte from the attach socket.
-const BUF_SIZE: usize = 8192;
-/// Stop reading from a side when the other is this far behind.
-const MAX_BACKLOG: usize = 256 * 1024;
-/// Longest message on a control connection.
-const MAX_LINE: usize = 64 * 1024;
 /// Most guest connections that have not said yet what they are.
-const MAX_NEW_STREAMS: usize = 16;
+const MAX_NEW_STREAMS: usize = 64;
+/// Longest name of a guest stream.
+const MAX_STREAM_NAME: usize = 128;
 /// How much of the guest console to keep on disk, and in memory for errors.
 const MAX_CONSOLE_FILE: usize = 1024 * 1024;
 const MAX_CONSOLE_TAIL: usize = 2048;
@@ -35,8 +36,8 @@ const MAX_CONSOLE_TAIL: usize = 2048;
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the guest may take to power off once the container has exited.
 const POWER_OFF_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long to wait for attached clients to read the last output.
-const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Most exec sessions that wait for their streams at once.
+const MAX_PENDING_EXECS: usize = 64;
 
 const EXIT_CODE_TIMEOUT: i32 = -1;
 const EXIT_CODE_KILLED: i32 = 128 + libc::SIGKILL;
@@ -46,7 +47,7 @@ const EXIT_CODE_UNKNOWN: i32 = 255;
 /// Runs the monitor and returns the exit code of the process that Podman waits
 /// for. The monitor itself goes on in the background.
 pub fn run(cfg: Config) -> i32 {
-    let sync = sync_pipe();
+    let mut sync = env_pipe("_OCI_SYNCPIPE");
     // SAFETY: there is only one thread, so the child may do anything.
     match unsafe { libc::fork() } {
         -1 => {
@@ -58,15 +59,10 @@ pub fn run(cfg: Config) -> i32 {
     }
 
     let monitor = daemonize(&cfg).and_then(|()| Monitor::new(cfg));
-    let report = |data: i64, message: &str| {
-        if let Some(mut sync) = sync {
-            let msg = serde_json::json!({"data": data, "message": message});
-            let _ = writeln!(sync, "{msg}");
-        }
-    };
     match monitor {
         Ok(mut monitor) => {
-            report(i64::from(std::process::id()), "");
+            report(&mut sync, i64::from(std::process::id()), "");
+            drop(sync);
             match monitor.run() {
                 Ok(()) => 0,
                 Err(e) => {
@@ -76,19 +72,10 @@ pub fn run(cfg: Config) -> i32 {
             }
         }
         Err(e) => {
-            report(-1, &format!("krunmon: {e}"));
+            report(&mut sync, -1, &format!("krunmon: {e}"));
             1
         }
     }
-}
-
-/// The pipe that Podman reads the PID or an error from.
-fn sync_pipe() -> Option<File> {
-    let fd: RawFd = std::env::var("_OCI_SYNCPIPE").ok()?.parse().ok()?;
-    // SAFETY: Podman passed the descriptor for this.
-    let file = unsafe { File::from_raw_fd(fd) };
-    util::set_cloexec(fd).ok()?;
-    Some(file)
 }
 
 fn daemonize(cfg: &Config) -> io::Result<()> {
@@ -108,168 +95,21 @@ fn daemonize(cfg: &Config) -> io::Result<()> {
     std::env::set_current_dir(&cfg.run_dir)
 }
 
-static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
-
-extern "C" fn on_signal(signal: libc::c_int) {
-    let byte = signal as u8;
-    // SAFETY: write is async-signal-safe, and errno is restored.
-    unsafe {
-        let errno = libc::__error();
-        let saved = *errno;
-        libc::write(
-            SIGNAL_PIPE.load(Ordering::Relaxed),
-            (&raw const byte).cast(),
-            1,
-        );
-        *errno = saved;
-    }
-}
-
-fn catch_signals() -> io::Result<File> {
-    let (r, w) = util::pipe()?;
-    util::set_nonblocking(r.as_raw_fd())?;
-    util::set_nonblocking(w.as_raw_fd())?;
-    SIGNAL_PIPE.store(std::os::fd::IntoRawFd::into_raw_fd(w), Ordering::Relaxed);
-    for signal in [
-        libc::SIGCHLD,
-        libc::SIGTERM,
-        libc::SIGINT,
-        libc::SIGHUP,
-        libc::SIGQUIT,
-    ] {
-        // SAFETY: the handler only does what is allowed in one.
-        unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = on_signal as *const () as usize;
-            action.sa_flags = libc::SA_RESTART;
-            libc::sigemptyset(&mut action.sa_mask);
-            util::check(libc::sigaction(signal, &action, std::ptr::null_mut()))?;
-        }
-    }
-    Ok(File::from(r))
-}
-
-fn listen(name: &str) -> io::Result<UnixListener> {
-    match std::fs::remove_file(name) {
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let listener = UnixListener::bind(name)?;
-    listener.set_nonblocking(true)?;
-    Ok(listener)
-}
-
-/// Accepts all pending connections.
-fn accept(listener: &UnixListener) -> Vec<UnixStream> {
-    let mut streams = Vec::new();
-    while let Ok((stream, _)) = listener.accept() {
-        if stream.set_nonblocking(true).is_ok() {
-            streams.push(stream);
-        }
-    }
-    streams
-}
-
-/// What a read on a non-blocking descriptor gave.
-enum ReadResult {
-    Data(usize),
-    Nothing,
-    Eof,
-}
-
-fn read(mut src: impl Read, buf: &mut [u8]) -> ReadResult {
-    match src.read(buf) {
-        Ok(0) => ReadResult::Eof,
-        Ok(n) => ReadResult::Data(n),
-        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
-            ReadResult::Nothing
-        }
-        Err(_) => ReadResult::Eof,
-    }
-}
-
-/// Data waiting to be written to a non-blocking stream.
-#[derive(Default)]
-struct Queue(VecDeque<u8>);
-
-impl Queue {
-    fn push(&mut self, data: &[u8]) {
-        self.0.extend(data);
-    }
-
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Writes as much as possible. Fails if the stream is closed.
-    fn flush(&mut self, mut dst: impl Write) -> io::Result<()> {
-        while !self.0.is_empty() {
-            match dst.write(self.0.as_slices().0) {
-                Ok(0) => return Err(ErrorKind::WriteZero.into()),
-                Ok(n) => drop(self.0.drain(..n)),
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
-}
-
-/// A connection with messages of one line.
-struct LineConn {
+/// A guest stream that has not said yet what it is.
+struct NewStream {
     stream: UnixStream,
-    input: Vec<u8>,
-    output: Queue,
+    name: Vec<u8>,
 }
 
-impl LineConn {
-    fn new(stream: UnixStream, input: Vec<u8>) -> Self {
-        LineConn {
-            stream,
-            input,
-            output: Queue::default(),
-        }
-    }
-
-    /// Reads what is there. Returns whether the connection is still open.
-    fn fill(&mut self) -> bool {
-        let mut buf = [0; BUF_SIZE];
-        match read(&self.stream, &mut buf) {
-            ReadResult::Data(n) => {
-                self.input.extend_from_slice(&buf[..n]);
-                // A message must end at some point.
-                self.input.len() <= MAX_LINE || self.input.contains(&b'\n')
-            }
-            ReadResult::Nothing => true,
-            ReadResult::Eof => false,
-        }
-    }
-
-    fn next_line(&mut self) -> Option<Vec<u8>> {
-        let end = self.input.iter().position(|&b| b == b'\n')?;
-        let mut line: Vec<u8> = self.input.drain(..=end).collect();
-        line.pop();
-        Some(line)
-    }
-
-    fn send(&mut self, msg: &impl serde::Serialize) {
-        if let Ok(mut line) = serde_json::to_vec(msg) {
-            line.push(b'\n');
-            self.output.push(&line);
-        }
-    }
-}
-
-struct AttachClient {
-    stream: UnixStream,
-    output: Queue,
-    /// The client sends no more.
-    eof: bool,
+/// An exec session whose streams the guest is opening.
+struct PendingExec {
+    /// The `krunmon exec` that waits for them, a ctl client.
+    client: u64,
+    /// The kinds of streams to pass on, in this order.
+    kinds: Vec<&'static str>,
+    streams: HashMap<&'static str, UnixStream>,
+    /// What the guest answered, once it did.
+    reply: Option<String>,
 }
 
 enum State {
@@ -300,6 +140,19 @@ struct Vmm {
     exited: bool,
 }
 
+/// Streams passed to a `krunmon exec`, which stay open here until it has
+/// them. macOS may flush a socket whose descriptor is in flight while
+/// nothing else refers to it: its collector of descriptors that nothing can
+/// receive runs whenever a Unix socket closes, and it can see one that is
+/// being received as such. A flushed socket reads as closed, and the guest
+/// fails to send to it.
+struct HandOff {
+    /// The connection that the streams went on, which `krunmon exec` closes
+    /// once it has them.
+    client: UnixStream,
+    _streams: Vec<UnixStream>,
+}
+
 /// An entry of the poll set.
 #[derive(Clone, Copy)]
 enum Token {
@@ -307,6 +160,7 @@ enum Token {
     Attach,
     Vsock,
     Ctl,
+    Fifo,
     Console,
     Control,
     Stdin,
@@ -314,6 +168,7 @@ enum Token {
     NewStream(usize),
     AttachClient(usize),
     CtlClient(u64),
+    HandOff(usize),
 }
 
 struct Monitor {
@@ -327,10 +182,15 @@ struct Monitor {
 
     attach: UnixListener,
     attach_clients: Vec<AttachClient>,
+    /// Where Podman asks to resize the terminal.
+    fifo: Option<CtlFifo>,
+    /// The last size asked for the terminal, which the guest gets when it is
+    /// there.
+    size: Option<(u16, u16)>,
 
     vsock: UnixListener,
     /// Streams of the guest that have not said yet which one they are.
-    new_streams: Vec<LineConn>,
+    new_streams: Vec<NewStream>,
     control: Option<LineConn>,
     stdin: Option<UnixStream>,
     stdin_queue: Queue,
@@ -340,6 +200,8 @@ struct Monitor {
     /// The guest closed these.
     stdout_eof: bool,
     stderr_eof: bool,
+    /// The credit for the output of the container that the guest is owed.
+    credit: Credit,
 
     vmm: Option<Vmm>,
     /// Locks on disks that only one VM at a time may use.
@@ -349,6 +211,10 @@ struct Monitor {
     network_conns: Vec<UnixStream>,
     /// Ctl clients that wait for the guest to answer a request.
     pending: HashMap<u64, u64>,
+    /// Exec sessions by ID, and the IDs of the guest requests for them.
+    execs: HashMap<String, PendingExec>,
+    exec_requests: HashMap<u64, String>,
+    handoffs: Vec<HandOff>,
     next_request: u64,
     power_off_sent: bool,
     /// When to end the VM.
@@ -375,7 +241,17 @@ impl Monitor {
                 cfg.log_tag.clone(),
             )?),
         };
-        let signals = catch_signals()?;
+        let signals = catch_signals(&[
+            libc::SIGCHLD,
+            libc::SIGTERM,
+            libc::SIGINT,
+            libc::SIGHUP,
+            libc::SIGQUIT,
+        ])?;
+        let fifo = match &cfg.bundle {
+            Some(bundle) => Some(CtlFifo::create(&bundle.join(CTL_FIFO))?),
+            None => None,
+        };
         let monitor = Monitor {
             state: State::Created,
             log,
@@ -385,6 +261,8 @@ impl Monitor {
             next_client: 0,
             attach: listen(ATTACH_SOCKET)?,
             attach_clients: Vec::new(),
+            fifo,
+            size: None,
             vsock: listen(VSOCK_SOCKET)?,
             new_streams: Vec::new(),
             control: None,
@@ -394,11 +272,16 @@ impl Monitor {
             stdout: None,
             stderr: None,
             stdout_eof: false,
-            stderr_eof: false,
+            // A terminal is all on standard output.
+            stderr_eof: cfg.terminal,
+            credit: Credit::default(),
             vmm: None,
             disk_locks: Vec::new(),
             network_conns: Vec::new(),
             pending: HashMap::new(),
+            execs: HashMap::new(),
+            handoffs: Vec::new(),
+            exec_requests: HashMap::new(),
             next_request: 1,
             power_off_sent: false,
             kill_vm_at: None,
@@ -463,6 +346,9 @@ impl Monitor {
         add(self.attach.as_raw_fd(), Token::Attach, true, false);
         add(self.vsock.as_raw_fd(), Token::Vsock, true, false);
         add(self.ctl.as_raw_fd(), Token::Ctl, true, false);
+        if let Some(fifo) = &self.fifo {
+            add(fifo.fd(), Token::Fifo, true, false);
+        }
         if let Some(console) = self.vmm.as_ref().and_then(|vmm| vmm.console.as_ref()) {
             add(console.as_raw_fd(), Token::Console, true, false);
         }
@@ -475,20 +361,17 @@ impl Monitor {
             let w = !self.stdin_queue.is_empty();
             add(stdin.as_raw_fd(), Token::Stdin, true, w);
         }
-        let behind = self
-            .attach_clients
-            .iter()
-            .any(|c| c.output.len() > MAX_BACKLOG);
+        // Always read the output: see Credit.
         for (stream, output) in [
             (&self.stdout, Output::Stdout),
             (&self.stderr, Output::Stderr),
         ] {
             if let Some(stream) = stream {
-                add(stream.as_raw_fd(), Token::Output(output), !behind, false);
+                add(stream.as_raw_fd(), Token::Output(output), true, false);
             }
         }
-        for (i, conn) in self.new_streams.iter().enumerate() {
-            add(conn.stream.as_raw_fd(), Token::NewStream(i), true, false);
+        for (i, new) in self.new_streams.iter().enumerate() {
+            add(new.stream.as_raw_fd(), Token::NewStream(i), true, false);
         }
         for (i, client) in self.attach_clients.iter().enumerate() {
             let r = !client.eof && self.stdin_queue.len() < MAX_BACKLOG;
@@ -498,6 +381,9 @@ impl Monitor {
         for (&id, client) in &self.ctl_clients {
             let w = !client.output.is_empty();
             add(client.stream.as_raw_fd(), Token::CtlClient(id), true, w);
+        }
+        for (i, handoff) in self.handoffs.iter().enumerate() {
+            add(handoff.client.as_raw_fd(), Token::HandOff(i), true, false);
         }
 
         let timeout = [self.kill_vm_at, self.timeout_at]
@@ -512,7 +398,7 @@ impl Monitor {
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if rc < 0 {
             let e = io::Error::last_os_error();
-            return if e.kind() == ErrorKind::Interrupted {
+            return if e.kind() == io::ErrorKind::Interrupted {
                 Ok(())
             } else {
                 Err(e)
@@ -521,6 +407,7 @@ impl Monitor {
 
         let mut closed_clients = Vec::new();
         let mut closed_streams = Vec::new();
+        let mut handed_off = Vec::new();
         for (fd, token) in fds.iter().zip(tokens) {
             if fd.revents == 0 {
                 continue;
@@ -529,25 +416,30 @@ impl Monitor {
                 Token::Signals => self.on_signals(),
                 Token::Attach => {
                     for stream in accept(&self.attach) {
-                        self.attach_clients.push(AttachClient {
-                            stream,
-                            output: Queue::default(),
-                            eof: false,
-                        });
+                        self.attach_clients.push(AttachClient::new(stream));
                     }
                 }
                 Token::Vsock => {
                     for stream in accept(&self.vsock) {
                         if self.new_streams.len() < MAX_NEW_STREAMS {
-                            self.new_streams.push(LineConn::new(stream, Vec::new()));
+                            self.new_streams.push(NewStream {
+                                stream,
+                                name: Vec::new(),
+                            });
                         }
                     }
                 }
                 Token::Ctl => {
                     for stream in accept(&self.ctl) {
                         self.ctl_clients
-                            .insert(self.next_client, LineConn::new(stream, Vec::new()));
+                            .insert(self.next_client, LineConn::new(stream));
                         self.next_client += 1;
+                    }
+                }
+                Token::Fifo => {
+                    if let Some(size) = self.fifo.as_mut().and_then(CtlFifo::read_size) {
+                        self.size = Some(size);
+                        self.send_size();
                     }
                 }
                 Token::Console => self.on_console(),
@@ -565,15 +457,25 @@ impl Monitor {
                     }
                 }
                 Token::CtlClient(id) => self.on_ctl_client(id),
+                Token::HandOff(i) => {
+                    let mut buf = [0; 64];
+                    if let ReadResult::Eof = read(&self.handoffs[i].client, &mut buf) {
+                        handed_off.push(i);
+                    }
+                }
             }
         }
         for i in closed_streams.into_iter().rev() {
-            let conn = self.new_streams.remove(i);
-            self.identify(conn);
+            let new = self.new_streams.remove(i);
+            self.identify(new);
         }
         for i in closed_clients.into_iter().rev() {
             self.attach_clients.remove(i);
         }
+        for i in handed_off.into_iter().rev() {
+            self.handoffs.remove(i);
+        }
+        self.grant_credit();
         Ok(())
     }
 
@@ -636,29 +538,129 @@ impl Monitor {
         }
     }
 
-    /// Reads the first line of a guest stream. Returns whether it is done.
+    /// Reads the name of a guest stream, a byte at a time so that what
+    /// follows stays in the stream, which may go to `krunmon exec`. Returns
+    /// whether it is done.
     fn on_new_stream(&mut self, i: usize) -> bool {
-        let conn = &mut self.new_streams[i];
-        !conn.fill() || conn.input.contains(&b'\n') || conn.input.len() > 64
+        let new = &mut self.new_streams[i];
+        loop {
+            let mut byte = [0];
+            match read(&new.stream, &mut byte) {
+                ReadResult::Data(_) => {
+                    new.name.push(byte[0]);
+                    if byte[0] == b'\n' || new.name.len() > MAX_STREAM_NAME {
+                        return true;
+                    }
+                }
+                ReadResult::Nothing => return false,
+                ReadResult::Eof => return true,
+            }
+        }
     }
 
-    fn identify(&mut self, mut conn: LineConn) {
-        let Some(name) = conn.next_line() else { return };
-        match name.as_slice() {
-            b"control" if self.control.is_none() && matches!(self.state, State::Starting(_)) => {
-                self.control = Some(conn);
+    fn identify(&mut self, new: NewStream) {
+        let Some(name) = new
+            .name
+            .strip_suffix(b"\n")
+            .and_then(|name| std::str::from_utf8(name).ok())
+        else {
+            return;
+        };
+        if let Some((kind, session)) = name.split_once(' ') {
+            return self.on_exec_stream(kind, session, new.stream);
+        }
+        match name {
+            "control" if self.control.is_none() && matches!(self.state, State::Starting(_)) => {
+                self.control = Some(LineConn::new(new.stream));
+                self.send_size();
                 self.on_control_lines();
             }
-            b"stdin" if self.stdin.is_none() && self.cfg.stdin => self.stdin = Some(conn.stream),
-            b"stdout" if self.stdout.is_none() && !self.stdout_eof => {
-                self.stdout = Some(conn.stream);
-                self.output(Output::Stdout, &conn.input);
+            "stdin" if self.stdin.is_none() && self.cfg.stdin => self.stdin = Some(new.stream),
+            "stdout" if self.stdout.is_none() && !self.stdout_eof => {
+                self.stdout = Some(new.stream);
             }
-            b"stderr" if self.stderr.is_none() && !self.stderr_eof => {
-                self.stderr = Some(conn.stream);
-                self.output(Output::Stderr, &conn.input);
+            "stderr" if self.stderr.is_none() && !self.stderr_eof => {
+                self.stderr = Some(new.stream);
             }
             _ => {} // not from our init
+        }
+    }
+
+    /// Sends the terminal size that Podman asked for to the guest.
+    fn send_size(&mut self) {
+        if let (true, Some((height, width)), Some(control)) =
+            (self.cfg.terminal, self.size, &mut self.control)
+        {
+            control.send(&GuestRequest::Resize { height, width });
+        }
+    }
+
+    fn on_exec_stream(&mut self, kind: &str, session: &str, stream: UnixStream) {
+        let Some(exec) = self.execs.get_mut(session) else {
+            return; // its krunmon exec is gone
+        };
+        let Some(&kind) = exec.kinds.iter().find(|&&k| k == kind) else {
+            return;
+        };
+        exec.streams.entry(kind).or_insert(stream);
+        self.complete_exec(session);
+    }
+
+    /// Passes the streams of an exec session to its krunmon exec once the
+    /// guest has opened them all, or the error of the guest.
+    fn complete_exec(&mut self, session: &str) {
+        let Some(exec) = self.execs.get(session) else {
+            return;
+        };
+        let done = match &exec.reply {
+            Some(error) => !error.is_empty() || exec.streams.len() == exec.kinds.len(),
+            None => false,
+        };
+        if !done {
+            return;
+        }
+        let Some(mut exec) = self.execs.remove(session) else {
+            return;
+        };
+        let error = exec.reply.take().unwrap_or_default();
+        if !error.is_empty() {
+            return self.reply(exec.client, &error);
+        }
+        let Some(client) = self.ctl_clients.remove(&exec.client) else {
+            return;
+        };
+        let reply = ExecReply {
+            error: String::new(),
+            streams: exec.kinds.iter().map(|k| k.to_string()).collect(),
+        };
+        let fds: Vec<RawFd> = exec
+            .kinds
+            .iter()
+            .filter_map(|k| exec.streams.get(k))
+            .map(AsRawFd::as_raw_fd)
+            .collect();
+        let mut line = serde_json::to_vec(&reply).unwrap_or_default();
+        line.push(b'\n');
+        // Nothing else was sent to the client, so there is room for this.
+        let _ = client.stream.set_nonblocking(false);
+        let sent = fdpass::send(&client.stream, &line, &fds);
+        let _ = client.stream.set_nonblocking(true);
+        match sent {
+            Ok(_) => self.handoffs.push(HandOff {
+                client: client.stream,
+                _streams: exec.streams.into_values().collect(),
+            }),
+            Err(e) => self.console_log(
+                format!("krunmon: passing the streams of an exec session: {e}\n").as_bytes(),
+            ),
+        }
+    }
+
+    /// Fails the exec sessions that wait, as the guest is gone.
+    fn fail_execs(&mut self) {
+        self.exec_requests.clear();
+        for exec in std::mem::take(&mut self.execs).into_values() {
+            self.reply(exec.client, "the container is not running");
         }
     }
 
@@ -673,6 +675,7 @@ impl Monitor {
             for client in std::mem::take(&mut self.pending).into_values() {
                 self.reply(client, "the container has exited");
             }
+            self.fail_execs();
         }
     }
 
@@ -709,7 +712,12 @@ impl Monitor {
                 }
             }
             GuestEvent::Reply { id, error } => {
-                if let Some(client) = self.pending.remove(&id) {
+                if let Some(session) = self.exec_requests.remove(&id) {
+                    if let Some(exec) = self.execs.get_mut(&session) {
+                        exec.reply = Some(error);
+                        self.complete_exec(&session);
+                    }
+                } else if let Some(client) = self.pending.remove(&id) {
                     self.reply(client, &error);
                 }
             }
@@ -782,7 +790,10 @@ impl Monitor {
         let Some(stream) = stream else { return };
         let mut buf = [0; BUF_SIZE];
         match read(stream, &mut buf) {
-            ReadResult::Data(n) => self.output(output, &buf[..n]),
+            ReadResult::Data(n) => {
+                self.output(output, &buf[..n]);
+                self.credit.took(output, n);
+            }
             ReadResult::Nothing => {}
             ReadResult::Eof => match output {
                 Output::Stdout => {
@@ -794,6 +805,24 @@ impl Monitor {
                     self.stderr_eof = true;
                 }
             },
+        }
+    }
+
+    /// Grants the guest credit for the output that left, unless attached
+    /// clients fall behind.
+    fn grant_credit(&mut self) {
+        let behind = self
+            .attach_clients
+            .iter()
+            .any(|c| c.output.len() > MAX_BACKLOG);
+        let Some(control) = &mut self.control else {
+            return;
+        };
+        for (output, bytes) in self.credit.grant(behind) {
+            control.send(&GuestRequest::Credit {
+                stream: output.name().into(),
+                bytes,
+            });
         }
     }
 
@@ -816,11 +845,7 @@ impl Monitor {
             self.console_log(format!("krunmon: logging: {e}\n").as_bytes());
         }
         for client in &mut self.attach_clients {
-            client
-                .output
-                .push(&u32::try_from(data.len() + 1).unwrap_or(0).to_be_bytes());
-            client.output.push(&[output as u8]);
-            client.output.push(data);
+            client.push(output, data);
         }
     }
 
@@ -847,8 +872,11 @@ impl Monitor {
             ReadResult::Eof => {
                 // The client may still read the output.
                 client.eof = true;
-                self.stdin_eof = true;
-                self.check_stdin_eof();
+                // As with Docker, a terminal stays open for the next client.
+                if !self.cfg.terminal {
+                    self.stdin_eof = true;
+                    self.check_stdin_eof();
+                }
             }
         }
         true
@@ -867,6 +895,8 @@ impl Monitor {
         }
         if !open {
             self.ctl_clients.remove(&id);
+            // Its exec session no longer needs streams.
+            self.execs.retain(|_, exec| exec.client != id);
         }
     }
 
@@ -907,7 +937,63 @@ impl Monitor {
                     self.reply(client, "the container was started");
                 }
             }
+            CtlRequest::Exec {
+                session,
+                terminal,
+                stdin,
+                config,
+            } => self.exec(client, session, terminal, stdin, config),
         }
+    }
+
+    /// Asks the guest to run a command for an exec session.
+    fn exec(
+        &mut self,
+        client: u64,
+        session: String,
+        terminal: bool,
+        stdin: bool,
+        config: serde_json::Value,
+    ) {
+        if session.is_empty() || !session.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return self.reply(client, "invalid exec session ID");
+        }
+        if self.execs.contains_key(&session) || self.execs.len() >= MAX_PENDING_EXECS {
+            return self.reply(client, "too many exec sessions are starting");
+        }
+        let Some(control) = self
+            .control
+            .as_mut()
+            .filter(|_| matches!(self.state, State::Running))
+        else {
+            return self.reply(client, "the container is not running");
+        };
+        let id = self.next_request;
+        self.next_request += 1;
+        control.send(&GuestRequest::Exec {
+            id,
+            session: session.clone(),
+            terminal,
+            stdin,
+            config,
+        });
+        let mut kinds = vec![EXEC_CONTROL, EXEC_STDOUT];
+        if !terminal {
+            kinds.push(EXEC_STDERR);
+        }
+        if stdin {
+            kinds.push(EXEC_STDIN);
+        }
+        self.exec_requests.insert(id, session.clone());
+        self.execs.insert(
+            session,
+            PendingExec {
+                client,
+                kinds,
+                streams: HashMap::new(),
+                reply: None,
+            },
+        );
     }
 
     fn reply(&mut self, client: u64, error: &str) {
@@ -1028,7 +1114,9 @@ impl Monitor {
         }
         for client in self.ctl_clients.values_mut() {
             let _ = client.stream.set_nonblocking(false);
-            let _ = client.stream.set_write_timeout(Some(FLUSH_TIMEOUT));
+            let _ = client
+                .stream
+                .set_write_timeout(Some(crate::io::FLUSH_TIMEOUT));
             let _ = client.output.flush(&client.stream);
         }
         let Some((code, oom)) = status else {
@@ -1049,25 +1137,11 @@ impl Monitor {
         ]
         .map(|path| util::write_atomic(&path, &code.to_string()));
         for client in &mut self.attach_clients {
-            let _ = client.stream.set_nonblocking(false);
-            let _ = client.stream.set_write_timeout(Some(FLUSH_TIMEOUT));
-            let _ = client.output.flush(&client.stream);
+            client.flush_last();
         }
         self.attach_clients.clear();
 
-        if let [command, args @ ..] = self.cfg.exit_command.as_slice() {
-            let mut command = Command::new(command);
-            command.args(args);
-            command
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            // SAFETY: setsid is async-signal-safe.
-            unsafe {
-                command.pre_exec(|| util::check(libc::setsid()).map(|_| ()));
-            }
-            command.spawn()?;
-        }
+        spawn_exit_command(&self.cfg.exit_command, None)?;
         for result in written {
             result?;
         }

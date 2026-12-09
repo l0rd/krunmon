@@ -5,10 +5,15 @@
 //! It is two processes: the monitor, and the VMM that the monitor starts as a
 //! child once Podman asks to start the container. libkrun ends the process
 //! that runs a VM whenever the guest does, so a monitor in the same process
-//! could not report how the container ended.
+//! could not report how the container ended. `krunmon exec` is a third one,
+//! for each command that Podman runs in the container.
 
 mod cli;
 mod ctl;
+mod exec;
+mod fdpass;
+mod fifo;
+mod io;
 mod log;
 mod monitor;
 mod network;
@@ -23,6 +28,7 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("--version") => println!("krunmon version {}", env!("CARGO_PKG_VERSION")),
         Some("ctl") => exit(ctl::run(&args[1..])),
+        Some("exec") => exit(exec::run(&args[1..])),
         Some("vmm") => {
             if let Err(e) = vmm::run(&args[1..]) {
                 eprintln!("krunmon: {e}");
