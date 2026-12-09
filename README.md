@@ -80,12 +80,12 @@ vmfiles directory:
 
 ```bash
 export CONTAINERS_HELPER_BINARY_DIR="<vmfiles-path>"
-export CONTAINER_HOST=krun://
 make podman
 ./bin/podman run --rm docker.io/library/alpine echo hello
 ```
 
-A `krun://` connection selects the native engine.
+As on Linux, this `podman` runs the native engine by default, and `--remote`
+makes it a client.
 Pulling needs a `policy.json` in `~/.config/containers` as Podman on macOS
 does not install one yet.
 Short names such as `alpine` also need a `registries.conf` there.
