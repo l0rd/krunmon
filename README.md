@@ -78,14 +78,18 @@ one run are there in the next. The guest console is in
 
 ### With Podman
 
-Build Podman's `macos-krun` branch with its native engine, and point it at the
-vmfiles directory:
+Build Podman's `macos-krun` branch with its native engine and its network
+switch, `krun-net`, and point it at the vmfiles directory:
 
 ```bash
 export CONTAINERS_HELPER_BINARY_DIR="<vmfiles-path>"
 make podman
+go build -o "$CONTAINERS_HELPER_BINARY_DIR/krun-net" ./cmd/krun-net
 ./bin/podman run --rm docker.io/library/alpine echo hello
 ```
+
+The initramfs embeds `krun-init`: make it again when `cmd/krun-init` changes,
+or every start fails with "not shared with the guest".
 
 As on Linux, this `podman` runs the native engine by default, and `--remote`
 makes it a client.
