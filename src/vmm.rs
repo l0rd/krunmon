@@ -2,13 +2,12 @@
 
 use std::io::{self, Read};
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::path::Path;
 
-use krun::device_builders::MmioDeviceManager;
-use krun::device_builders::TsiFlags;
-use krun::device_builders::VsockDevice;
 use krun::{
-    BlockDevice, ConsoleDevice, DiskFormat, FsDevice, KernelFormat, LogLevel, LogOptions, LogStyle,
-    NetDevice, NetFlags, Payload, PermissionSemantics, RngDevice, SyncMode, VmmBuilder,
+    BlockDevice, ConsoleDevice, DeviceManager, DiskFormat, FsDevice, KernelFormat,
+    MmioDeviceManager, NetDevice, NetFlags, Payload, PermissionSemantics, RngDevice, SyncMode,
+    TsiFlags, VmmBuilder, VsockDevice,
 };
 
 use crate::protocol::{FIRST_NETWORK_FD, PORT, VSOCK_SOCKET, VmConfig};
@@ -21,6 +20,25 @@ const GUEST_CID: u64 = 3;
 const VIRTIO_NET_F_MAC: u32 = 1 << 5;
 
 const CMDLINE: &str = "console=hvc0 quiet panic=-1";
+
+/// Writes libkrun's errors to standard error, which is the log.
+struct Logger;
+
+impl log::Log for Logger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Error
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            eprintln!("[{} {}] {}", record.level(), record.target(), record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static LOGGER: Logger = Logger;
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let [path] = args else {
@@ -40,7 +58,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn run_vm(config: &VmConfig) -> Result<(), Box<dyn std::error::Error>> {
-    krun::init_log(None, LogLevel::Error, LogStyle::Never, LogOptions::NO_ENV)?;
+    log::set_logger(&LOGGER).map_err(|e| e.to_string())?;
+    log::set_max_level(log::LevelFilter::Error);
 
     let mut devices = MmioDeviceManager::new();
 
@@ -51,7 +70,7 @@ fn run_vm(config: &VmConfig) -> Result<(), Box<dyn std::error::Error>> {
     devices.add(RngDevice::new()?);
 
     for disk in &config.disks {
-        let mut device = BlockDevice::new(&disk.id, &disk.path, DiskFormat::Raw)?;
+        let mut device = BlockDevice::new(&disk.id, Path::new(&disk.path), DiskFormat::Raw)?;
         device.set_read_only(disk.read_only);
         if !disk.read_only {
             device.set_sync_mode(SyncMode::Relaxed);
@@ -61,9 +80,9 @@ fn run_vm(config: &VmConfig) -> Result<(), Box<dyn std::error::Error>> {
 
     for share in &config.shares {
         let mut device = if share.read_only {
-            FsDevice::new_read_only(&share.tag, &share.path)?
+            FsDevice::new_read_only(&share.tag, Path::new(&share.path))?
         } else {
-            FsDevice::new(&share.tag, &share.path)?
+            FsDevice::new(&share.tag, Path::new(&share.path))?
         };
         if share.read_only {
             // The files belong to the macOS user: show them as root's.
@@ -82,28 +101,28 @@ fn run_vm(config: &VmConfig) -> Result<(), Box<dyn std::error::Error>> {
         devices.add(NetDevice::new_unixgram_fd(
             &format!("net{i}"),
             fd,
-            &mac,
+            mac,
             VIRTIO_NET_F_MAC,
             NetFlags::empty(),
         )?);
     }
 
     let mut vsock = VsockDevice::new(GUEST_CID, TsiFlags::empty())?;
-    vsock.add_unix_port(PORT, VSOCK_SOCKET, false);
+    vsock.add_unix_port(PORT, Path::new(VSOCK_SOCKET), false);
     devices.add(vsock);
 
     let payload = Payload::load_external(
-        &config.kernel,
+        Path::new(&config.kernel),
         KernelFormat::Raw,
-        Some(&config.initramfs),
+        Some(Path::new(&config.initramfs)),
         CMDLINE,
     )?;
-    VmmBuilder::new()
+    let mut builder = VmmBuilder::new();
+    builder
         .vcpus(config.cpus)?
         .ram_mib(config.memory_mib)?
         .payload(payload)
-        .devices(devices)
-        .build()?
-        .run();
-    Err("the event loop ended".into())
+        .devices(devices);
+    // It only returns if the VM fails to start.
+    match builder.build()?.run_and_exit()? {}
 }
